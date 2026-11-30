@@ -199,6 +199,7 @@
     .episode-channel { padding: 3px 6px; border: 1px solid var(--border-strong); border-radius: 5px; font-size: 9px; font-weight: 750; }
     .episode-number { color: var(--muted); font-size: 9px; }
     .episode-arc { display: block; overflow: hidden; margin-top: 6px; color: var(--text); font-size: 11px; font-weight: 650; white-space: nowrap; text-overflow: ellipsis; }
+    .episode-video-title { display: block; overflow: hidden; margin-top: 4px; color: var(--muted); font-size: 10px; font-weight: 500; white-space: nowrap; text-overflow: ellipsis; }
     .empty-state { grid-column: 1 / -1; padding: 38px 18px; border: 1px dashed var(--border-strong); border-radius: 12px; color: var(--muted); text-align: center; font-size: 12px; }
     .footer { padding: 6px 2px 16px; color: var(--muted); font-size: 10px; line-height: 1.5; }
     .footer a { text-decoration: underline; text-underline-offset: 2px; }
@@ -248,7 +249,7 @@
       <label class="search">
         <span class="search-symbol" aria-hidden="true"><i data-lucide="search"></i></span>
         <span class="sr-only">Search episodes</span>
-        <input id="searchInput" type="search" placeholder="Search episodes…" autocomplete="off" spellcheck="false">
+        <input id="searchInput" type="search" placeholder="Search titles, arcs, channels, IDs…" autocomplete="off" spellcheck="false">
       </label>
       <button class="icon-btn" id="themeButton" type="button" aria-label="Switch to light theme" title="Toggle theme"><i data-lucide="sun"></i></button>
     </header>
@@ -489,7 +490,8 @@ ParrotX2,40,163,Dimensional War Arc,-YEo4K3UcRk
     const STORAGE = {
       theme: 'usmp_theme_v3',
       watched: 'usmp_watched_v3',
-      last: 'usmp_last_v3'
+      last: 'usmp_last_v3',
+      titles: 'usmp_video_titles_v1'
     };
     const CHANNEL_ORDER = ['SpokeIsHere', 'ParrotX2', 'Wemmbu', 'FlameFrags'];
     const CHANNEL_SHORT = {
@@ -601,6 +603,12 @@ ParrotX2,40,163,Dimensional War Arc,-YEo4K3UcRk
     const dataElement = $('episodeData');
     const parsed = parseEpisodeData(dataElement ? dataElement.textContent : '');
     const EPISODES = parsed.episodes;
+    const storedTitles = safeRead(STORAGE.titles, {});
+    const titleCache = storedTitles && typeof storedTitles === 'object' && !Array.isArray(storedTitles) ? storedTitles : {};
+    EPISODES.forEach((episode) => {
+      const cachedTitle = titleCache[episode.id];
+      if (typeof cachedTitle === 'string' && cachedTitle.trim()) episode.title = cachedTitle.trim();
+    });
 
     const storedTheme = safeRead(STORAGE.theme, null);
     const preferredTheme = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
@@ -624,16 +632,35 @@ ParrotX2,40,163,Dimensional War Arc,-YEo4K3UcRk
     $('themeButton').addEventListener('click', () => setTheme(state.theme === 'dark' ? 'light' : 'dark'));
 
     function channelLabel(channel) { return CHANNEL_SHORT[channel] || channel; }
+    function normalizeSearchText(value) {
+      return String(value || '')
+        .normalize('NFKD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, ' ')
+        .trim();
+    }
     function filteredEpisodes() {
-      const query = state.query.toLowerCase();
+      const query = normalizeSearchText(state.query);
+      const terms = query ? query.split(/\s+/).filter(Boolean) : [];
       return EPISODES.filter((episode) => {
         if (state.channel !== 'all' && episode.channel !== state.channel) return false;
         if (state.arc !== 'all' && episode.arc !== state.arc) return false;
-        if (!query) return true;
-        const searchable = [episode.channel, channelLabel(episode.channel), episode.arc,
-          'episode ' + episode.chEp, String(episode.chEp), String(episode.number), episode.id]
-          .join(' ').toLowerCase();
-        return searchable.includes(query);
+        if (!terms.length) return true;
+        const searchable = normalizeSearchText([
+          episode.title,
+          episode.channel,
+          channelLabel(episode.channel),
+          episode.arc,
+          'episode ' + episode.chEp,
+          'channel episode ' + episode.chEp,
+          'smp ' + episode.number,
+          String(episode.chEp),
+          String(episode.number),
+          episode.id
+        ].join(' '));
+        // Every search word must match, but words can appear in any order.
+        return terms.every((term) => searchable.includes(term));
       });
     }
     function makeButton(className, text, attrs) {
@@ -743,12 +770,58 @@ ParrotX2,40,163,Dimensional War Arc,-YEo4K3UcRk
         const channel = document.createElement('span'); channel.className = 'episode-channel'; channel.textContent = channelLabel(episode.channel);
         const channelEp = document.createElement('span'); channelEp.className = 'episode-number'; channelEp.textContent = 'Ep ' + episode.chEp;
         const arc = document.createElement('span'); arc.className = 'episode-arc'; arc.textContent = episode.arc;
-        top.append(channel, channelEp); meta.append(top, arc); card.append(thumb, meta);
+        const videoTitle = document.createElement('span'); videoTitle.className = 'episode-video-title';
+        videoTitle.textContent = episode.title || '';
+        videoTitle.hidden = !episode.title;
+        if (episode.title) card.title = episode.title;
+        top.append(channel, channelEp); meta.append(top, arc, videoTitle); card.append(thumb, meta);
         card.addEventListener('click', () => playEpisode(episode));
         fragment.append(card);
       });
       container.append(fragment);
       icons();
+    }
+
+    let titleRefreshTimer = null;
+    function scheduleTitleRefresh() {
+      if (titleRefreshTimer !== null) return;
+      titleRefreshTimer = window.setTimeout(() => {
+        titleRefreshTimer = null;
+        renderGrid();
+        updateNavigation();
+      }, 250);
+    }
+
+    async function fetchVideoTitle(episode) {
+      const endpoint = 'https://www.youtube.com/oembed?url=' +
+        encodeURIComponent('https://www.youtube.com/watch?v=' + episode.id) + '&format=json';
+      try {
+        const response = await fetch(endpoint);
+        if (!response.ok) return;
+        const data = await response.json();
+        const title = typeof data.title === 'string' ? data.title.trim() : '';
+        if (!title) return;
+        episode.title = title;
+        titleCache[episode.id] = title;
+        safeWrite(STORAGE.titles, titleCache);
+        scheduleTitleRefresh();
+      } catch (_) {
+        // A deleted, private, blocked, or unavailable video may not expose oEmbed metadata.
+      }
+    }
+
+    async function loadVideoTitles() {
+      const pending = EPISODES.filter((episode) => !episode.title);
+      let nextIndex = 0;
+      const worker = async () => {
+        while (nextIndex < pending.length) {
+          const episode = pending[nextIndex];
+          nextIndex += 1;
+          await fetchVideoTitle(episode);
+        }
+      };
+      const workerCount = Math.min(5, pending.length);
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
     }
 
     function showNotice(element, message, details) {
@@ -874,6 +947,7 @@ ParrotX2,40,163,Dimensional War Arc,-YEo4K3UcRk
     }
 
     initialize();
+    loadVideoTitles();
   })();
   </script>
 </body>
